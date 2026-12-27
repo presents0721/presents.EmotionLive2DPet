@@ -23,24 +23,23 @@ messageBus.on('expression', (msg) => { __petStopExpressions(); model.expression(
 // 动作同样是一段一段的：演完/保持时间到要能回默认姿势，否则举手、换道具这类 Loop=true 的
 // motion3 会一直被引擎循环，看起来「调用一次就换不回去」。
 window.__petMotionSeq = 0;
+// 原生动作的参数登记表做成全局的：ExpressionModule 和具身层谁开始新动作，
+// 都要先停掉旧动作、把旧参数交回或复位，否则两段 motion3 会直接叠加。
+window.__petNativeMotionParams = window.__petNativeMotionParams || [];
 function __petStopMotions() {
     try {
         const manager = model && model.internalModel ? model.internalModel.motionManager : null;
         if (manager && typeof manager.stopAllMotions === 'function') manager.stopAllMotions();
     } catch (e) {}
 }
-// 动作参数不会自己回默认：停掉动作后要把它们写回默认值，否则手/道具会停在最后一帧
-let __petActiveMotionParams = [];
-function __petRememberMotionParams(ids) {
+function __petTrackMotionParams(ids) {
     if (!Array.isArray(ids)) return;
     for (const id of ids) {
-        if (id && __petActiveMotionParams.includes(id) === false) __petActiveMotionParams.push(id);
+        if (id && window.__petNativeMotionParams.indexOf(id) < 0) window.__petNativeMotionParams.push(id);
     }
 }
-function __petResetMotionParams() {
-    const ids = __petActiveMotionParams;
-    __petActiveMotionParams = [];
-    if (!ids.length) return;
+function __petWriteParamDefaults(ids) {
+    if (!Array.isArray(ids) || !ids.length) return;
     try {
         const core = model && model.internalModel ? model.internalModel.coreModel : null;
         if (!core) return;
@@ -59,11 +58,45 @@ function __petResetMotionParams() {
         }
     } catch (e) {}
 }
+// exceptIds 是新动作要用的参数：这些先保留，等新动作自己接管；其余旧参数释放
+window.__petResetNativeMotionParams = function (exceptIds) {
+    const keep = Array.isArray(exceptIds) ? exceptIds : [];
+    const keepSet = new Set(keep);
+    const ids = window.__petNativeMotionParams.slice();
+    window.__petNativeMotionParams = keep.slice();
+    const mapped = [];
+    const unmapped = [];
+    for (const id of ids) {
+        if (keepSet.has(id)) continue;
+        if (window.__petIsParamMapped && window.__petIsParamMapped(id)) mapped.push(id);
+        else unmapped.push(id);
+    }
+    if (mapped.length) {
+        if (window.__petEmbodimentOwnsMotion && window.__petEmbodimentOwnsMotion()
+            && window.__petBeginParamHandover) {
+            window.__petBeginParamHandover(mapped);
+        } else {
+            __petWriteParamDefaults(mapped);
+        }
+    }
+    __petWriteParamDefaults(unmapped);
+};
+// 任何原生动作开始前都走这里：停掉旧动作 + 释放旧参数（新动作要用的除外）
+window.__petStopAllNativeMotions = function (exceptIds) {
+    window.__petMotionSeq = (window.__petMotionSeq || 0) + 1;
+    __petStopMotions();
+    window.__petResetNativeMotionParams(exceptIds);
+};
+function __petRememberMotionParams(ids) { __petTrackMotionParams(ids); }
+function __petResetMotionParams() { window.__petResetNativeMotionParams([]); }
 function __petStopAndResetMotions() {
     __petStopMotions();
     __petResetMotionParams();
 }
 messageBus.on('motion', (msg) => {
+    // 新动作开始前先停掉旧动作，并把旧动作占用的参数交回具身层或复位；
+    // 不这样做，上一段 motion3 的参数会留在模型上，和新动作直接叠加。
+    window.__petStopAllNativeMotions(msg.params);
     const seq = ++window.__petMotionSeq;
     __petRememberMotionParams(msg.params);
     console.warn('[Embodiment] 原生动作', msg.group, msg.index, 'autoStop=', msg.autoStopSeconds);
@@ -131,6 +164,15 @@ messageBus.on('expression_reset', () => {
         lastPlayExpressionTime = DateTime.Now;
     }
 
+    /// <summary>清掉当前表情并交还给情绪层；用于额头三态切回「正常」。</summary>
+    public void ClearExpression()
+    {
+        externalHold = false;
+        heldExpression = null;
+        lastPlayExpressionTime = null;
+        bridge.SendMessage("expression_reset");
+    }
+
     /// <summary>
     /// 播放动作。seconds 由她决定：
     /// 不填=演一遍后自动回到默认（自循环的过渡动作也会被停下）；&gt;0=保持这么多秒后停下；
@@ -175,6 +217,12 @@ messageBus.on('expression_reset', () => {
                 resetAfter = autoStop;
             }
         }
+        // 没有时长元数据时也要有个兜底：AI 不写 seconds 不能因此变成永久循环
+        if (seconds is null && autoStop <= 0)
+        {
+            autoStop = 3.0;
+            resetAfter = 3.0;
+        }
         bridge.SendMessage("motion", new {
             group, index, autoStopSeconds = autoStop, resetAfterSeconds = resetAfter, @params = motionParams
         });
@@ -195,6 +243,9 @@ messageBus.on('expression_reset', () => {
     CancellationTokenSource? motionHoldCts;
     /// <summary>面板固定了表情：暂停自动回收，避免之前一次性表情的 5 秒计时把新固定的表情收掉。</summary>
     bool externalHold;
+
+    /// <summary>当前是否有长期保持的表情（额头三态或面板固定）；有的话触摸反应不要再抢原生表情。</summary>
+    public bool IsExpressionHeld => externalHold || heldExpression != null;
 
     /// <summary>外观面板固定/切换表情时调用，让本模块停止自动回收。</summary>
     public void HoldExternally(string id)

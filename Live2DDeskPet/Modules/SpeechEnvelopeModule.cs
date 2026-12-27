@@ -25,6 +25,7 @@ public sealed class SpeechEnvelopeModule : IPetModule, IDisposable
         if (speechService != null)
         {
             speechService.AudioStarted += OnAudioStarted;
+            speechService.AudioPlaying += OnAudioPlaying;
             speechService.AudioStopped += OnAudioStopped;
         }
     }
@@ -40,23 +41,45 @@ public sealed class SpeechEnvelopeModule : IPetModule, IDisposable
     {
         if (speechService == null) return;
         speechService.AudioStarted -= OnAudioStarted;
+        speechService.AudioPlaying -= OnAudioPlaying;
         speechService.AudioStopped -= OnAudioStopped;
     }
 
-    void OnAudioStarted(SpeechAudioContext context)
+    // 新版 Speech 5.2.0：AudioStarted 为无参 Action，真 PCM 由 AudioPlaying(SpeechContext) 逐块推送
+    void OnAudioStarted() { }
+
+    void OnAudioPlaying(SpeechContext context)
     {
         try
         {
+            const int windowMs = 60;
+            float[] envelope = BuildEnvelope(context.Pcm, 960); // 16kHz 单声道约 60ms
             bridge.SendMessage("voice_envelope", new {
-                envelope = context.Envelope,
-                windowMs = context.WindowMs > 0 ? context.WindowMs : 60,
-                startUnixMs = context.StartUnixMs
+                envelope,
+                windowMs,
+                startUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             });
         }
         catch (Exception e)
         {
             logger.LogError(e, "发送语音包络失败");
         }
+    }
+
+    static float[] BuildEnvelope(float[]? pcm, int step)
+    {
+        if (pcm == null || pcm.Length == 0) return Array.Empty<float>();
+        int count = (pcm.Length + step - 1) / step;
+        float[] result = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            int from = i * step;
+            int to = Math.Min(from + step, pcm.Length);
+            float sum = 0f;
+            for (int j = from; j < to; j++) sum += pcm[j] * pcm[j];
+            result[i] = MathF.Sqrt(sum / Math.Max(1, to - from));
+        }
+        return result;
     }
 
     void OnAudioStopped()

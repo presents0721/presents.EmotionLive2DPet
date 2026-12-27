@@ -17,8 +17,14 @@ public class OutfitMemory
     /// <summary>键是参数 ID。0=显示/穿上，1=隐藏/脱下；没有记录表示模型默认状态。</summary>
     public Dictionary<string, int> States { get; set; } = new();
 
-    /// <summary>自动情绪表演（情绪/FACS/视线/原生动作）。关掉后只保留用户手动固定的表演。</summary>
+    /// <summary>自动情绪表演（情绪/FACS/原生动作）。旧版总开关，新版拆成下面两项；保留用于回退。</summary>
     public bool AutoPerformance { get; set; } = true;
+
+    /// <summary>具身表情层：情绪、FACS 与原生表情。null=旧版未记录。</summary>
+    public bool? AutoExpression { get; set; }
+
+    /// <summary>具身动作层：自动待机动作、原生动作与随机小动作。null=旧版未记录。</summary>
+    public bool? AutoMotion { get; set; }
 
     /// <summary>一直保持的表情或姿势表情名；为空表示不固定。</summary>
     public string? Expression { get; set; }
@@ -174,7 +180,8 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
     readonly string memoryKey = $"{storageKey.Value}/EmotionLive2DPet/Outfit";
     bool loaded;
     bool subscribed;
-    bool autoPerformance = true;
+    bool autoExpression = true;
+    bool autoMotion = true;
     string? pinnedExpression;
     string? pinnedMotion;
     /// <summary>当前内存里的开关状态属于哪个模型；换模型时用它判断是否需要整体清空。</summary>
@@ -199,18 +206,10 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
 }
 #pet-outfit-panel .os-fold { font-size:10px; font-weight:400; color:#bbb; cursor:pointer; padding:0 3px; }
 #pet-outfit-panel .os-fold:hover { color:#fff; }
-#pet-outfit-panel.folded .os-auto,
 #pet-outfit-panel.folded .os-tabs,
 #pet-outfit-panel.folded #os-list,
 #pet-outfit-panel.folded .os-close { display:none; }
 #pet-outfit-panel.folded { width:auto; }
-#pet-outfit-panel .os-auto {
-    display:flex; justify-content:space-between; align-items:center; cursor:pointer;
-    padding:6px 10px; border-bottom:1px solid rgba(255,255,255,0.08);
-}
-#pet-outfit-panel .os-auto:hover { background:rgba(255,255,255,0.10); }
-#pet-outfit-panel .os-auto-val { font-size:11px; color:#4ade80; }
-#pet-outfit-panel .os-auto.off .os-auto-val { color:#f87171; }
 #pet-outfit-panel .os-tabs { display:flex; background:rgba(255,255,255,0.05); }
 #pet-outfit-panel .os-tab {
     flex:1; text-align:center; padding:6px 0; cursor:pointer; font-size:11px; color:#999;
@@ -237,9 +236,6 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
     public string HtmlCode => @"
 <div id='pet-outfit-panel'>
     <div class='os-title'><span>外观与表演</span><span class='os-fold' data-act='os-fold'>收起</span></div>
-    <div class='os-auto' id='os-auto-row' data-act='auto'>
-        <span>具身表演（自动情绪）</span><span class='os-auto-val' id='os-auto-val'>开</span>
-    </div>
     <div class='os-tabs'>
         <div class='os-tab on' data-tab='expression'>表情</div>
         <div class='os-tab' data-tab='action'>动作</div>
@@ -256,7 +252,7 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
     if (window.__petOutfit) return;
     window.__petOutfit = true;
 
-    var state = { auto: true, expressions: [], motions: [], actions: [], others: [], pins: [] };
+    var state = { expressions: [], motions: [], actions: [], others: [], pins: [] };
     var tab = 'expression';
     var motionTimer = null;
     var currentMotionKey = null;
@@ -365,22 +361,22 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
     }
 
     function applyList(msg) {
-        state.auto = !(msg && msg.auto === false);
         state.expressions = (msg && msg.expressions) || [];
         state.motions = (msg && msg.motions) || [];
         state.actions = (msg && msg.actions) || [];
         state.others = (msg && msg.others) || [];
         state.pins = (msg && msg.pins) || [];
-        var row = document.getElementById('os-auto-row');
-        var val = document.getElementById('os-auto-val');
-        if (row) row.classList.toggle('off', !state.auto);
-        if (val) val.textContent = state.auto ? '开' : '关';
         renderList();
     }
 
     // 动作参数不会自己回默认：停掉固定动作后写回默认值，否则手/道具停在最后一帧
     function resetMotionParams(ids) {
         if (!ids || !ids.length) return;
+        // 具身动作层正在接管参数时，交给它从当前值平滑交回，不要硬跳回默认
+        if (window.__petEmbodimentOwnsMotion && window.__petEmbodimentOwnsMotion()) {
+            if (window.__petBeginParamHandover) window.__petBeginParamHandover(ids);
+            return;
+        }
         try {
             var core = model && model.internalModel ? model.internalModel.coreModel : null;
             if (!core) return;
@@ -400,6 +396,7 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
         } catch (e) {}
     }
     function stopMotionLoop(force) {
+        window.__petMotionPinned = false;
         if (motionTimer) { clearInterval(motionTimer); motionTimer = null; }
         // 没有本模块固定的动作时，不要顺手停掉 AI 刚播的原生动作
         var owned = currentMotionKey !== null || currentMotionParams.length > 0;
@@ -417,6 +414,7 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
     }
     function startMotionLoop(msg) {
         if (motionTimer) { clearInterval(motionTimer); motionTimer = null; }
+        window.__petMotionPinned = !!(msg && msg.enabled);
         if (!msg || !msg.enabled) { stopMotionLoop(); return; }
 
         var group = msg.group;
@@ -538,11 +536,6 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
             if (window.__petReportUi) window.__petReportUi();
             return;
         }
-        if (act === 'auto') {
-            postMessage({type:'switch_auto', enabled: !state.auto});
-            return;
-        }
-
         var kind = t.getAttribute('data-kind');
         var key = t.getAttribute('data-key');
         if (!kind || !key) return;
@@ -771,9 +764,18 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
         }
         if (type == "switch_auto")
         {
-            autoPerformance = !(data.TryGetProperty("enabled", out JsonElement enabledProp) && enabledProp.ValueKind == JsonValueKind.False);
-            SaveStates();
-            ApplyToFrontend();
+            bool? expression = ReadOptionalBool(data, "expression");
+            bool? motion = ReadOptionalBool(data, "motion");
+            if (expression == null && motion == null)
+            {
+                // 旧版只发 enabled：两个层一起切
+                bool enabled = !(data.TryGetProperty("enabled", out JsonElement enabledProp) && enabledProp.ValueKind == JsonValueKind.False);
+                SetAutoPerformance(enabled, enabled);
+            }
+            else
+            {
+                SetAutoPerformance(expression ?? autoExpression, motion ?? autoMotion);
+            }
             return;
         }
         if (type == "switch_pin")
@@ -814,10 +816,33 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
         SendAll();
     }
 
+    /// <summary>右键「具身表情」开关读取用。</summary>
+    public bool AutoExpression => autoExpression;
+
+    /// <summary>右键「具身动作」开关读取用。</summary>
+    public bool AutoMotion => autoMotion;
+
+    /// <summary>两个层一起设置（旧版总开关或兼容逻辑用）。</summary>
+    public void SetAutoPerformance(bool expression, bool motion)
+    {
+        if (autoExpression == expression && autoMotion == motion) return;
+        autoExpression = expression;
+        autoMotion = motion;
+        SaveStates();
+        ApplyToFrontend();
+    }
+
+    public void SetAutoExpression(bool enabled) => SetAutoPerformance(enabled, autoMotion);
+    public void SetAutoMotion(bool enabled) => SetAutoPerformance(autoExpression, enabled);
+
     /// <summary>把最新的总开关、固定表情/动作与列表推给前端，并在需要时重新应用固定表演。</summary>
     void ApplyToFrontend()
     {
-        bridge.SendMessage("auto_performance", new { enabled = autoPerformance });
+        bridge.SendMessage("auto_performance", new {
+            enabled = autoExpression && autoMotion,
+            expression = autoExpression,
+            motion = autoMotion,
+        });
 
         // 取消固定（或没有固定）时要把表情收回去，否则长期避让会让它一直挂在脸上
         if (string.IsNullOrEmpty(pinnedExpression))
@@ -870,7 +895,9 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
         }).ToArray();
 
         bridge.SendMessage("switch_list", new {
-            auto = autoPerformance,
+            auto = autoExpression && autoMotion,
+            autoExpression = autoExpression,
+            autoMotion = autoMotion,
             expressions = expressions.Select(option => new {
                 key = option.Name,
                 label = option.Label,
@@ -1059,6 +1086,14 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
         return text.Any(char.IsLetter) || text.StartsWith('_');
     }
 
+    static bool? ReadOptionalBool(JsonElement data, string name)
+    {
+        if (data.TryGetProperty(name, out JsonElement prop) == false) return null;
+        if (prop.ValueKind == JsonValueKind.True) return true;
+        if (prop.ValueKind == JsonValueKind.False) return false;
+        return null;
+    }
+
     // ---- 持久化 ----
 
     void LoadStates()
@@ -1077,7 +1112,10 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
             }
             foreach (KeyValuePair<string, int> entry in memory.States)
                 states[entry.Key] = entry.Value;
-            autoPerformance = memory.AutoPerformance;
+            // 旧版只有一个 AutoPerformance：没记录新字段时，两层都沿用旧值
+            bool legacy = memory.AutoPerformance;
+            autoExpression = memory.AutoExpression ?? legacy;
+            autoMotion = memory.AutoMotion ?? legacy;
             pinnedExpression = memory.Expression;
             pinnedMotion = memory.Motion;
         }
@@ -1094,7 +1132,9 @@ public sealed class OutfitModule(PetBridge bridge, PetModelMetadata metadata, St
             storage.SetObject(memoryKey, new OutfitMemory {
                 ModelName = metadata.ModelName,
                 States = new Dictionary<string, int>(states, StringComparer.OrdinalIgnoreCase),
-                AutoPerformance = autoPerformance,
+                AutoPerformance = autoExpression && autoMotion,
+                AutoExpression = autoExpression,
+                AutoMotion = autoMotion,
                 Expression = pinnedExpression,
                 Motion = pinnedMotion,
             });

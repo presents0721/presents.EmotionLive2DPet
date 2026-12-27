@@ -259,6 +259,11 @@ public class MouseThroughModule : IPetModule, IDisposable
         }
     }
 
+    public bool IsMouseThrough => mouseThrough;
+
+    /// <summary>Ctrl+Alt+L 热键：在常态/穿透态之间切换。</summary>
+    public void ToggleMouseThrough() => SetMouseThrough(!mouseThrough);
+
     public void SetMouseThrough(bool enabled)
     {
         mouseThrough = enabled;

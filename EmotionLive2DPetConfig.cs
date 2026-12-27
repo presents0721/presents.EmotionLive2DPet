@@ -23,7 +23,7 @@ public class EmotionLive2DPetConfig
     [Description("手动指定水印参数固定值，形如 Param191=1;Param71=1；留空则用模型自带水印表情里的值")]
     public string WatermarkParamOverride { get; set; } = "";
 
-    [Description("表情强度倍率（0.2 ~ 2.0）。越大，FACS 表情越明显；默认 1.8 已放大嘴形、眼笑与眉毛幅度")]
+    [Description("表情强度倍率（0.2 ~ 3.0）。越大，FACS 表情越明显；1.8 是自然档，2.4~3.0 适合二次元夸张/颜艺")]
     public double ExpressionIntensity { get; set; } = 1.8;
 
     [Description("身体动作幅度倍率（0.2 ~ 2.0）。影响头部摆动、身体倾斜和呼吸")]

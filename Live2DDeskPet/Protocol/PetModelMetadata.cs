@@ -79,7 +79,7 @@ public class PetModelMetadata
 
     /// <summary>
     /// 已知模型的兼容修正：moc3 SHA-256 → 需要隐藏 color pass 的 drawable 下标。
-    /// 用于屏蔽部分模型里「遮罩素材被当普通图层画出来」的黑块（例如大肥鱼/DeepSeek 免费公皮鼻子的 513、514）。
+    /// 用于屏蔽部分模型里「遮罩素材被当普通图层画出来」的黑块（例如部分免费公皮鼻子的 513、514）。
     /// 按文件哈希匹配，所有拿到同一份 moc3 的用户都会自动生效，不依赖本地配置。
     /// </summary>
     static readonly Dictionary<string, string[]> KnownMaskArtDrawables = new(StringComparer.OrdinalIgnoreCase)

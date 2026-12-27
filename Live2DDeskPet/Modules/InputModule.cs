@@ -8,20 +8,19 @@ public class InputModule : IPetModule, IDisposable
 {
     public string CssCode => @"
 #input-container {
-    position:fixed; top:50%; left:50%;
-    transform:translate(-50%, -50%) scale(var(--ui-scale));
-    transform-origin:center center;
+    position:fixed; bottom:14px; left:50%;
+    transform:translate(-50%, 0) scale(var(--ui-scale));
+    transform-origin:center bottom;
     width:220px; background:rgba(0,0,0,0.4);
     backdrop-filter:blur(10px); border-radius:20px;
     padding:4px 12px; display:flex; align-items:center;
     border:1px solid rgba(255,255,255,0.15);
     z-index:2000;
     box-shadow:0 4px 10px rgba(0,0,0,0.2);
-    opacity:0; transition:opacity 0.3s;
+    opacity:0; visibility:hidden; pointer-events:none;
+    transition:opacity 0.2s ease, visibility 0.2s;
 }
-body:hover #input-container,
-#input-container:focus-within { opacity:1; }
-#input-container.off { display:none; }
+#input-container.show { opacity:1; visibility:visible; pointer-events:auto; }
 #chat-input {
     flex:1; background:transparent; border:none; outline:none;
     color:white; font-size:13px; padding:6px;
@@ -42,16 +41,10 @@ body:hover #input-container,
     color:white; cursor:pointer; z-index:2000;
     box-shadow:0 4px 10px rgba(0,0,0,0.2);
     border:1px solid rgba(255,255,255,0.15);
-    opacity:0; transition:opacity 0.3s, background 0.3s, opacity 0.3s;
+    opacity:0; transition:opacity 0.3s, background 0.3s;
 }
 #input-toggle-btn.near { opacity:1; }
 #input-toggle-btn:hover { background:rgba(0,0,0,0.6); }
-#input-toggle-btn.faded {
-    filter:grayscale(1);
-    background:rgba(0,0,0,0.22);
-    border-color:rgba(255,255,255,0.1);
-}
-#input-toggle-btn.faded:hover { background:rgba(0,0,0,0.35); }
 ";
     public string HtmlCode => @"
 <div id='input-container'>
@@ -74,6 +67,20 @@ body:hover #input-container,
     var btn = document.getElementById('send-btn');
     var container = document.getElementById('input-container');
     var toggleBtn = document.getElementById('input-toggle-btn');
+
+    function showInput(focus) {
+        container.classList.add('show');
+        if (window.__petReportUi) window.__petReportUi();
+        if (focus) setTimeout(function() { try { input.focus(); } catch (e) {} }, 120);
+    }
+    function hideInput() {
+        container.classList.remove('show');
+        if (window.__petReportUi) window.__petReportUi();
+        try { input.blur(); } catch (e) {}
+    }
+    window.__petInputShow = showInput;
+    window.__petInputHide = hideInput;
+
     var onSend = function() {
         var text = input.value.trim();
         if (text) {
@@ -82,31 +89,45 @@ body:hover #input-container,
         }
     };
     btn.onclick = onSend;
-    input.onkeydown = function(e) { if (e.key === 'Enter') onSend(); };
+    input.onkeydown = function(e) {
+        if (e.key === 'Enter') onSend();
+        if (e.key === 'Escape') hideInput();
+    };
 
-    messageBus.on('input_state', function(msg) {
-        container.classList.toggle('off', !msg.on);
-        toggleBtn.classList.toggle('faded', !msg.on);
+    // 小气泡按钮 = 显示/收起输入框
+    toggleBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        if (container.classList.contains('show')) hideInput(); else showInput(true);
     });
-    toggleBtn.addEventListener('click', function() { postMessage({type:'input_toggle'}); });
 
-    postMessage({type:'input_toggle_ready'});
+    messageBus.on('input_toggle', function(msg) {
+        if (msg && msg.on === false) hideInput(); else showInput(true);
+    });
+    messageBus.on('input_show', function() { showInput(true); });
+    messageBus.on('input_hide', function() { hideInput(); });
+
+    // 点输入框和气泡按钮以外的地方，或按 Esc，自动收起
+    document.addEventListener('mousedown', function(e) {
+        if (!container.classList.contains('show')) return;
+        if (container.contains(e.target) || toggleBtn.contains(e.target)) return;
+        hideInput();
+    }, true);
+
+    // 双击角色也可以直接开始说话
+    window.addEventListener('dblclick', function(e) {
+        if (window.petEditOn || (e.target && e.target.tagName !== 'CANVAS')) return;
+        showInput(true);
+    }, true);
 })();
 ";
 
     readonly PetBridge bridge;
     readonly InputEventCallback onInput;
-    readonly StorageSystem storage;
-    readonly string inputEnabledKey;
-    bool inputEnabled = true;
 
-    public InputModule(PetBridge bridge, InputEventCallback onInput, StorageSystem storage, PetStorageKey storageKey)
+    public InputModule(PetBridge bridge, InputEventCallback onInput)
     {
         this.bridge = bridge;
         this.onInput = onInput;
-        this.storage = storage;
-        inputEnabledKey = $"{storageKey.Value}/Live2DDeskPet/InputEnabled";
-        inputEnabled = storage.GetObject(inputEnabledKey, true);
         bridge.OnMessage += OnBridgeMessage;
     }
     public void Dispose()
@@ -116,23 +137,8 @@ body:hover #input-container,
 
     void OnBridgeMessage(string type, JsonElement data)
     {
-        switch (type)
-        {
-            case "input":
-                if (inputEnabled)
-                {
-                    string text = data.GetProperty("text").GetString() ?? "";
-                    onInput(text);
-                }
-                break;
-            case "input_toggle_ready":
-                bridge.SendMessage("input_state", new { on = inputEnabled });
-                break;
-            case "input_toggle":
-                inputEnabled = !inputEnabled;
-                storage.SetObject(inputEnabledKey, inputEnabled);
-                bridge.SendMessage("input_state", new { on = inputEnabled });
-                break;
-        }
+        if (type != "input") return;
+        string text = data.TryGetProperty("text", out JsonElement textProp) ? (textProp.GetString() ?? "") : "";
+        if (string.IsNullOrWhiteSpace(text) == false) onInput(text);
     }
 }

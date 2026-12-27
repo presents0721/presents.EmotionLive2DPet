@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 
 namespace presents.EmotionLive2DPet;
@@ -39,11 +40,11 @@ public class WindowInteractionModule : IPetModule, IDisposable
 
         window.MouseMoved += OnMouseMoved;
         bridge.OnMessage += OnMessage;
-        detector.WindowShaken += () => Play("window_shake", "大幅晃动");
-        detector.WindowMoved += () => Play("window_move", "快速移动");
-        detector.MouseShaken += () => Play("mouse_shake", "鼠标快速转圈");
+        detector.WindowShaken += () => Play("window_shake", "我刚刚被晃得厉害");
+        detector.WindowMoved += () => Play("window_move", "我刚刚被快速移动了");
+        detector.MouseShaken += () => Play("mouse_shake", "鼠标在我身上快速转圈");
 
-        Play("startup", "启动");
+        Play("startup", "我刚刚醒来");
     }
 
     public void Dispose()
@@ -57,10 +58,10 @@ public class WindowInteractionModule : IPetModule, IDisposable
     {
         if (type != "poke_hit") return;
         bool combo = data.TryGetProperty("combo", out JsonElement cb) && cb.ValueKind == JsonValueKind.True;
-        if (combo) { Play("mouse_combo", "连续触摸"); return; }
+        if (combo) { Play("mouse_combo", "我刚刚被连续摸了好几下"); return; }
         string category = data.TryGetProperty("category", out JsonElement c) ? (c.GetString() ?? "") : "";
-        if (category == "head") Play("head", "点头部");
-        else if (category == "body") Play("body", "点身体");
+        if (category == "head") Play("head", "我的头被点了点");
+        else if (category == "body") Play("body", "我的身体被点了点");
     }
 
     void OnMouseMoved()
@@ -78,12 +79,19 @@ public class WindowInteractionModule : IPetModule, IDisposable
     void Play(string type, string description)
     {
         if (!Allowed(type)) return;
-        onInteracted.Invoke($"桌宠被{description}");
+        bool hasPool = metadata.Interactions.TryGetValue(type, out List<InteractionItem>? pool) && pool.Count > 0;
+        bool hasContent = hasPool && pool!.Any(item =>
+            string.IsNullOrEmpty(item.Text) == false ||
+            string.IsNullOrEmpty(item.Exp) == false ||
+            item.Mtn != null);
 
-        if (metadata.Interactions.TryGetValue(type, out List<InteractionItem>? pool) == false || pool.Count == 0)
-            return;
+        // 模型没有可用的点头部配置时，不在这里上报/播放，交给 MouseInteractionModule 的本地摸头兜底
+        if (hasContent == false && type == "head") return;
 
-        InteractionItem item = pool[Random.Shared.Next(pool.Count)];
+        onInteracted.Invoke(description);
+        if (hasPool == false) return;
+
+        InteractionItem item = pool![Random.Shared.Next(pool.Count)];
         if (string.IsNullOrEmpty(item.Text) == false)
             subtitleModule.Show(item.Text);
         if (string.IsNullOrEmpty(item.Exp) == false)

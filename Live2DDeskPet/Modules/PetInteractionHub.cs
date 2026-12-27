@@ -48,8 +48,8 @@ public class PetInteractionHub
     /// </summary>
     public static readonly (string Key, string Label, string Group, bool Default)[] BoolCatalog =
     {
-        ("dwell",      "停留注视", "感知", true),
-        ("neglect",    "久不理",   "感知", true),
+        ("dwell",      "鼠标停留", "感知", false),
+        ("neglect",    "鼠标久未动", "感知", false),
         ("menu",       "右键菜单", "感知", true),
         ("edge",       "贴边吸附", "桌面", false),
         ("return",     "拖出爬回", "桌面", false),
@@ -188,5 +188,28 @@ public class PetInteractionHub
     {
         if (string.IsNullOrWhiteSpace(message)) return;
         onInteracted?.Invoke(message);
+    }
+
+    long localReactionUntil;
+
+    /// <summary>本地触摸反应开始：这段时间里 AI 的身体表演先等着，避免把即时反应顶掉。</summary>
+    public void HoldLocalReaction(double seconds)
+    {
+        if (seconds <= 0) return;
+        long until = Environment.TickCount64 + (long)(Math.Min(seconds, 6) * 1000);
+        long current;
+        do
+        {
+            current = System.Threading.Interlocked.Read(ref localReactionUntil);
+            if (until <= current) return;
+        }
+        while (System.Threading.Interlocked.CompareExchange(ref localReactionUntil, until, current) != current);
+    }
+
+    /// <summary>本地反应还要演多久（毫秒）；0 表示可以立即执行。</summary>
+    public int LocalReactionWaitMs()
+    {
+        long remaining = System.Threading.Interlocked.Read(ref localReactionUntil) - Environment.TickCount64;
+        return (int)Math.Clamp(remaining, 0, 5000);
     }
 }

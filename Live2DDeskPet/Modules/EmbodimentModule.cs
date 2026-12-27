@@ -17,6 +17,7 @@ public sealed class EmbodimentModule : IPetModule, IDisposable
     readonly PetModelContext modelContext;
     readonly PetWindow window;
     readonly PetConfigContext configContext;
+    readonly PetInteractionHub hub;
     readonly ILogger<EmotionLive2DPet> logger;
 
     /// <summary>前端上报的主导情绪。</summary>
@@ -27,12 +28,14 @@ public sealed class EmbodimentModule : IPetModule, IDisposable
         PetModelContext modelContext,
         PetWindow window,
         PetConfigContext configContext,
+        PetInteractionHub hub,
         ILogger<EmotionLive2DPet> logger)
     {
         this.bridge = bridge;
         this.modelContext = modelContext;
         this.window = window;
         this.configContext = configContext;
+        this.hub = hub;
         this.logger = logger;
 
         bridge.OnMessage += OnBridgeMessage;
@@ -138,13 +141,16 @@ public sealed class EmbodimentModule : IPetModule, IDisposable
                     && motionMeta.Loop
             }).ToArray(),
             lipSyncIds = metadata.LipSyncParameterIds,
+            // 物理演算输出参数由作者物理驱动，前端不能再直接写，否则手/头发/裙摆会僵住
+            physicsOutputIds = metadata.PhysicsOutputIds.ToArray(),
             // 用户在「表情校准」面板里手动调的通道倍率（按模型记忆），1 = 完全自动校准
             calibrationGains = CalibrationStore.GainsFor(metadata.ModelName),
             config = new {
                 expressionIntensity = config.ExpressionIntensity,
                 bodyMotionGain = config.BodyMotionGain,
                 idleEnabled = config.IdleMotionEnabled,
-                gazeFollow = config.GazeFollowEnabled,
+                // 插件设置里的「视线跟随鼠标」是总许可，右键「鼠标追踪」开关是日常快捷开关
+                gazeFollow = config.GazeFollowEnabled && hub.IsOn("gaze_follow"),
                 lipSyncEnabled = config.SpeechLipSyncEnabled,
                 autoChat = config.AutoEmotionFromChat
             }
@@ -186,6 +192,15 @@ public sealed class EmbodimentModule : IPetModule, IDisposable
         });
     }
 
+    /// <summary>鼠标捏脸/轻戳的 AU 叠加层：松手归零只清这一层，不会清掉 AI 同时写的 pet_face。</summary>
+    public void SetDragFace(IReadOnlyDictionary<string, double> aus, double seconds)
+    {
+        bridge.SendMessage("pet_face_drag_au", new {
+            aus,
+            seconds
+        });
+    }
+
     /// <summary>直接设置连续 VAD 情绪目标。</summary>
     public void SetVAD(double valence, double arousal, double dominance, double amount = 1.0)
     {
@@ -204,13 +219,24 @@ public sealed class EmbodimentModule : IPetModule, IDisposable
     }
 
     /// <summary>指定一段整段手势（挥手/鞠躬/比心…）；模型缺手臂参数时自动只演头身层。</summary>
-    public void PlayGesture(string name, double intensity = 0.75, double seconds = 0)
+    public void PlayGesture(string name, double intensity = 0.75, double seconds = 0, bool queue = false)
     {
         if (string.IsNullOrWhiteSpace(name)) return;
         bridge.SendMessage("pet_gesture", new {
             name = name.Trim(),
             intensity = Math.Clamp(intensity, 0.2, 1.0),
-            seconds = Math.Max(0, seconds)
+            seconds = Math.Max(0, seconds),
+            queue
+        });
+    }
+
+    /// <summary>自由摆一组手臂关节（值为 -1~1 的语义量），保持指定秒数后自动回正。</summary>
+    public void PlayPose(IReadOnlyDictionary<string, double> values, double seconds = 2.5)
+    {
+        if (values == null || values.Count == 0) return;
+        bridge.SendMessage("pet_pose", new {
+            values,
+            seconds = Math.Clamp(seconds, 0.4, 20.0)
         });
     }
 

@@ -496,7 +496,17 @@ function buildProfile(settings, engine) {
       add('eyeBlinkR', { target: eyeOpenIds[1], mode: 'subtract', scale: 1, min: eyeRange.min, max: eyeRange.max });
       sources.eyeBlinkR = 'derived';
     }
-    // 眯眼与 eyeOpen 共用目标，必须叠加（subtract）；系数沿用 SDK 的 0.22
+  }
+
+  const squintIds = selector.pair(
+    ['squint', '眯眼', '眯'],
+    ['LEyeSquint', 'ParamEyeLSquint'],
+    ['REyeSquint', 'ParamEyeRSquint']);
+  if (squintIds.length) {
+    add('eyeSquint', positiveRule(squintIds, gainOf('eyeSquint')));
+    sources.eyeSquint = 'name-match';
+  } else if (eyeOpenIds.length) {
+    // 没有专用眯眼通道时退回 SDK 的做法：与 eyeOpen 共用目标，叠加（subtract），系数 0.22
     add('eyeSquint', subtractRule(eyeOpenIds, 0.22 * gainOf('eyeSquint')));
     sources.eyeSquint = 'derived';
   }
@@ -524,28 +534,70 @@ function buildProfile(settings, engine) {
   add('bodyY', bipolarRule(bodyY, gainOf('bodyY')));
   add('bodyZ', bipolarRule(bodyZ, gainOf('bodyZ')));
 
-  // ---- 手臂（可选通道）：只有模型真的暴露手臂参数时才映射 ----
-  // Cubism 官方示例常用 ParamArmLA01/RA01（肩）、ParamArmLA02（肘）；VTuber 导出常见 ParamArmLA/ParamArmRA。
-  // 缺失时手势层自动降级成头/身动作，写不存在的参数在 Cubism 里是空操作。
-  const pickArmParam = (preferredIds, pattern) =>
-    selector.preferred(preferredIds) ?? (parameters.find((item) => pattern.test(item.id))?.id);
-  const armLShoulder = pickArmParam(['ParamArmLA01', 'ParamArmLA', 'ParamArmL'], /^ParamArmL(?:A?0?1)?$/i);
-  const armRShoulder = pickArmParam(['ParamArmRA01', 'ParamArmRA', 'ParamArmR'], /^ParamArmR(?:A?0?1)?$/i);
-  add('armLShoulder', bipolarRule(armLShoulder, gainOf('armLShoulder')));
-  add('armRShoulder', bipolarRule(armRShoulder, gainOf('armRShoulder')));
-  if (armLShoulder) sources.armLShoulder = 'standard-id';
-  if (armRShoulder) sources.armRShoulder = 'standard-id';
+  // ---- 手臂（可选通道）：大臂/小臂/手腕/手指四段，左右各一 ----
+  // 手臂大参数（LArm/RArm/LForearm…）在多数模型里是物理演算输出，直接写会和作者物理打架，
+  // 所以只挑「不属于物理输出」的自由关节（如 R大臂z / R小臂 Z / R手腕 Z / R 食指）；
+  // 没有自由关节的模型自动降级：佩戴 physicsOutputIds 的 ID 一律不写。
+  const physicsOutputIds = new Set((settings.physicsOutputIds || []).map((id) => String(id).toLowerCase()));
+  const isPhysicsOutput = (id) => physicsOutputIds.has(String(id).toLowerCase());
+  const ARM_SIDE_PATTERN = {
+    L: /(^|[^a-z])l(eft)?($|[^a-z])|左/,
+    R: /(^|[^a-z])r(ight)?($|[^a-z])|右/,
+  };
+  const ARM_JOINT_NEEDLES = {
+    upper: ['大臂', '上臂', 'upperarm'],
+    forearm: ['小臂', '前臂', 'forearm', 'elbow'],
+    wrist: ['手腕', 'wrist'],
+    hand: ['手指', '食指', 'hand', 'finger'],
+  };
+  const pickArmJoint = (side, joint, preferredIds = []) => {
+    const preferred = preferredIds.find((id) => paramIds.has(id) && isPhysicsOutput(id) === false);
+    if (preferred) return preferred;
+    const needles = ARM_JOINT_NEEDLES[joint];
+    let best;
+    let bestScore = 0;
+    for (const parameter of parameters) {
+      if (isPhysicsOutput(parameter.id)) continue;
+      const haystack = normalizeText(`${parameter.id} ${parameter.name}`);
+      // 透视辅助参数左右共用，不能当成某一侧的关节
+      if (/透视|perspective/.test(haystack)) continue;
+      if (ARM_SIDE_PATTERN[side].test(`${String(parameter.id).toLowerCase()} ${haystack}`) === false) continue;
+      // 明确是「肩/肩胛」的参数不算大臂，留给专有模型
+      if (joint === 'upper' && /肩|shoulder|scapula/.test(haystack)) continue;
+      const score = needles.filter((needle) => matchesSelectorNeedle(parameter, needle)).length;
+      if (score > bestScore) { best = parameter.id; bestScore = score; }
+    }
+    return best;
+  };
+  const ARM_CHAINS = [
+    ['armLUpper', 'L', 'upper', ['ParamArmLA01', 'ParamArmLA', 'ParamArmL', 'LArm']],
+    ['armLForearm', 'L', 'forearm', ['ParamArmLA02', 'ParamArmLA2', 'LForearm']],
+    ['armLWrist', 'L', 'wrist', ['ParamArmLW', 'LWrist']],
+    ['armLHand', 'L', 'hand', ['ParamArmLHand', 'LHand']],
+    ['armRUpper', 'R', 'upper', ['ParamArmRA01', 'ParamArmRA', 'ParamArmR', 'RArm']],
+    ['armRForearm', 'R', 'forearm', ['ParamArmRA02', 'ParamArmRA2', 'RForearm']],
+    ['armRWrist', 'R', 'wrist', ['ParamArmRW', 'RWrist']],
+    ['armRHand', 'R', 'hand', ['ParamArmRHand', 'RHand']],
+  ];
+  for (const [key, side, joint, preferred] of ARM_CHAINS) {
+    const id = pickArmJoint(side, joint, preferred);
+    add(key, bipolarRule(id, gainOf(key)));
+    if (id) sources[key] = isPhysicsOutput(id) ? 'physics-locked' : 'free-joint';
+  }
 
   const mouthForm = pickStandard('mouthSmile',
     [selector.one(['mouthform', '嘴变形', '嘴　变形'], ['ParamMouthForm'])])[0];
+  // 二次元嘴型常把左右嘴角拆成独立参数；一起写，笑脸才拉得开
+  const mouthCorners = selector.many(['smilel', 'smiler', 'smile', '嘴角上扬', '口角上'], ['mouthform', 'eye']);
   if (mouthForm) {
-    add('mouthSmile', positiveRule(mouthForm, gainOf('mouthSmile')));
+    add('mouthSmile', positiveRule(unique([mouthForm, ...mouthCorners]), gainOf('mouthSmile')));
+    if (mouthCorners.length) sources.mouthSmile = 'name-match';
     // 嘴角下撇与微笑共用嘴形参数：用 SDK 的 subtract 叠加，不用两套 set 互相覆盖
     add('mouthFrown', subtractRule(mouthForm, gainOf('mouthFrown')));
     sources.mouthFrown = 'derived';
   } else {
     // 少数模型没有嘴形参数，而是把嘴角上抬/下撇拆成两个独立参数（如 上がり口 / 下がり口）
-    const mouthUp = collectTargets(['mouth up', '上がり口', '嘴角上', '口角上']);
+    const mouthUp = unique([...collectTargets(['mouth up', '上がり口', '嘴角上', '口角上']), ...mouthCorners]);
     const mouthDown = collectTargets(['mouth down', '下がり口', '嘴角下', '口角下']);
     if (mouthUp.length) { add('mouthSmile', positiveRule(mouthUp, gainOf('mouthSmile'))); sources.mouthSmile = 'name-match'; }
     if (mouthDown.length) { add('mouthFrown', positiveRule(mouthDown, gainOf('mouthFrown'))); sources.mouthFrown = 'name-match'; }
@@ -558,6 +610,13 @@ function buildProfile(settings, engine) {
     ? declaredLipSync
     : pickStandard('mouthOpen', [selector.one(['mouthopeny', '嘴张开', '张开和闭合'], ['ParamMouthOpenY'])]);
   add('mouthOpen', absoluteRule(mouthOpenIds));
+
+  // 下巴开闭：不少模型的可视张嘴由 JawOpen 控制，和标准口型参数一起驱动才张得开
+  const jawOpen = selector.one(['jawopen', '下巴开闭', '下巴'], []);
+  if (jawOpen) {
+    add('jawOpen', absoluteRule([jawOpen]));
+    sources.jawOpen = 'name-match';
+  }
 
   const mouthPucker = selector.one(['mouthpucker', '鼓嘴', '嘟嘴'], []);
   add('mouthPucker', positiveRule([mouthPucker], gainOf('mouthPucker')));
@@ -598,6 +657,24 @@ function buildProfile(settings, engine) {
   const sweatIds = collectTargets(['sweat', '汗'], ['泪']);
   if (sweatIds.length) sources.sweat = 'name-match';
   add('sweat', positiveRule(sweatIds, gainOf('sweat')));
+
+  // ---- 颜艺专用通道：鼓脸 / 蚊香眼 / 震惊眼（模型有才映射，物理输出一律跳过） ----
+  const pickWritable = (ids) => ids.find((id) => paramIds.has(id) && isPhysicsOutput(id) === false);
+  const cheekPuff = pickWritable(['CheeckPuff']) ?? selector.one(['鼓脸'], []);
+  if (cheekPuff && isPhysicsOutput(cheekPuff) === false) {
+    add('cheekPuff', positiveRule([cheekPuff], gainOf('cheekPuff')));
+    sources.cheekPuff = 'name-match';
+  }
+  const eyeRoll = pickWritable(['AniEyerolling']) ?? selector.one(['蚊香眼'], []);
+  if (eyeRoll && isPhysicsOutput(eyeRoll) === false) {
+    add('eyeRoll', positiveRule([eyeRoll], gainOf('eyeRoll')));
+    sources.eyeRoll = 'name-match';
+  }
+  const shockEye = pickWritable(['SHOCKEYE']) ?? selector.one(['震惊眼', 'shock eye'], []);
+  if (shockEye && isPhysicsOutput(shockEye) === false) {
+    add('shockEye', positiveRule([shockEye], gainOf('shockEye')));
+    sources.shockEye = 'name-match';
+  }
 
   const breath = pickStandard('breath', [selector.one(['breath', '呼吸'], ['ParamBreath'])])[0];
   add('breath', absoluteRule([breath].filter(Boolean)));
@@ -738,8 +815,11 @@ function buildProfile(settings, engine) {
   // 注意不能写 profile.motionMap：那是 Soullink 自带的「情绪→单个动作绑定」字段，
   // 前端编排层用的是自己的候选池（带冷却），字段名必须区分开。
   if (Object.keys(emotionMotionMap).length) profile.emotionMotionMap = emotionMotionMap;
-  // 手臂是否可用：前端手势层据此决定叠加手臂关键帧还是只演头/身
-  profile.armCapable = Boolean(armLShoulder || armRShoulder);
+  // 手臂是否可用：前端手势层据此决定叠加手臂关键帧还是只演头/身；
+  // armParamIds 同时用于动作抑制白名单（自由关节允许被手势覆盖）
+  const armParamIds = unique(ARM_CHAINS.map(([key]) => map[key]?.target).filter(Boolean));
+  profile.armCapable = armParamIds.length > 0;
+  profile.armParamIds = armParamIds;
 
   // 保留未映射参数信息，便于调试面板展示
   profile.debug = {

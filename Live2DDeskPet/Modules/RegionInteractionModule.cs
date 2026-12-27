@@ -21,9 +21,12 @@ public class RegionInteractionModule : IPetModule, IDisposable
 {
     public string JsCode => @"
 window.petEditOn = false;
+window.__petFaceDragged = false;
 // 拖动（移动桌宠）时窗口跟着光标走，松手仍会触发一次 click；累计按住期间的原始位移来区分「点」和「拖」
 var pcAcc = 0, pcDragged = false;
-window.addEventListener('mousedown', function(e) { pcAcc = 0; pcDragged = false; }, true);
+window.addEventListener('mousedown', function(e) {
+    pcAcc = 0; pcDragged = false; window.__petFaceDragged = false;
+}, true);
 window.addEventListener('mousemove', function(e) {
     if ((e.buttons & 1) === 0) return;
     pcAcc += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
@@ -31,6 +34,7 @@ window.addEventListener('mousemove', function(e) {
 }, true);
 window.addEventListener('click', function(e) {
     if (window.petEditOn) return; // 编辑模式不触发交互
+    if (window.__petFaceDragged) { window.__petFaceDragged = false; return; } // 捏脸拖动结束的 click 不算点击
     if (pcDragged) return;        // 拖动过就不算点击
     if (e.target && e.target.tagName !== 'CANVAS') return;
     // 空白穿透由 body_mask（鼠标穿透模块）处理，这里只做区域匹配。
@@ -39,8 +43,63 @@ window.addEventListener('click', function(e) {
     postMessage({type:'region_click', x: e.clientX, y: e.clientY, mx: v.mx || 0, my: v.my || 0, ms: v.ms || 0});
     reportPokeHit(e.clientX, e.clientY);
 });
-// ---- 原版命中区交互：命中 Head/Body 区域，或 2.5 秒内连续摸到第 3 下 ----
+// ---- 命中区交互：原版 Head/Body 池 + 模型无关的全身分区 ----
 var pokeCombo = 0, pokeLast = 0;
+function modelBounds() {
+    try {
+        if (typeof model === 'undefined' || !model || typeof model.getBounds !== 'function') return null;
+        var b = model.getBounds();
+        if (!b || b.width < 8 || b.height < 8) return null;
+        return b;
+    } catch (e) { return null; }
+}
+// 不依赖模型有没有 HitAreas：按模型包围盒把身体分成额头/脸/手/胸/腰/胯/腿/脚。
+// 有 HitArea 名字时优先用名字（手/脚/腰等），没有时按纵坐标比例兜底。
+function zoneAt(x, y, areas) {
+    var text = '';
+    try { text = (areas || []).join(' ').toLowerCase(); } catch (e) { }
+    if (text.indexOf('forehead') >= 0 || text.indexOf('额头') >= 0) return 'forehead';
+    if (text.indexOf('cheek') >= 0 || text.indexOf('face') >= 0 || text.indexOf('脸') >= 0 || text.indexOf('頬') >= 0) return 'face';
+    if (text.indexOf('hand') >= 0 || text.indexOf('arm') >= 0 || text.indexOf('手') >= 0) return 'hand';
+    if (text.indexOf('foot') >= 0 || text.indexOf('feet') >= 0 || text.indexOf('足') >= 0 || text.indexOf('脚') >= 0) return 'feet';
+    if (text.indexOf('leg') >= 0 || text.indexOf('thigh') >= 0 || text.indexOf('腿') >= 0) return 'legs';
+    if (text.indexOf('chest') >= 0 || text.indexOf('breast') >= 0 || text.indexOf('胸') >= 0) return 'chest';
+    if (text.indexOf('waist') >= 0 || text.indexOf('腰') >= 0) return 'waist';
+    if (text.indexOf('hip') >= 0 || text.indexOf('胯') >= 0 || text.indexOf('臀') >= 0) return 'hip';
+
+    var b = modelBounds();
+    if (!b) {
+        if (text.indexOf('head') >= 0 || text.indexOf('头') >= 0) return 'head';
+        if (text.indexOf('body') >= 0 || text.indexOf('身体') >= 0) return 'body';
+        return null;
+    }
+    if (x < b.x || x > b.x + b.width || y < b.y || y > b.y + b.height) return null;
+    var rx = (x - b.x) / b.width;
+    var ry = (y - b.y) / b.height;
+    if (ry < 0.14) {
+        // 头顶中心留给额头三态，其余头顶/两侧头发算「头」，单击摸头
+        return rx > 0.36 && rx < 0.64 ? 'forehead' : 'head';
+    }
+    if (ry < 0.3) {
+        // 只有中间的脸颊区域算捏脸；两侧头发仍然是头
+        return rx > 0.3 && rx < 0.7 ? 'face' : 'head';
+    }
+    if ((rx < 0.18 || rx > 0.82) && ry < 0.62) return 'hand';
+    if (ry < 0.42) return 'chest';
+    if (ry < 0.56) return 'waist';
+    if (ry < 0.66) return 'hip';
+    if (ry < 0.86) return 'legs';
+    return 'feet';
+}
+var zoneName = '', zoneAtTime = 0, zoneTaps = 0;
+function rememberZone(zone) {
+    var now = Date.now();
+    if (zone === zoneName && now - zoneAtTime < 2500) zoneTaps++;
+    else zoneTaps = 1;
+    zoneName = zone;
+    zoneAtTime = now;
+    return zoneTaps;
+}
 function reportPokeHit(x, y) {
     try {
         if (typeof model === 'undefined' || !model || typeof model.hitTest !== 'function') return;
@@ -51,6 +110,12 @@ function reportPokeHit(x, y) {
             if (a.indexOf('head') >= 0) { cat = 'head'; break; }
             if (a.indexOf('body') >= 0) cat = 'body';
         }
+        var zone = zoneAt(x, y, areas);
+        // 从模型包围盒判左右：被戳左边就往右躲，反应有方向感
+        var side = 1;
+        var box = modelBounds();
+        if (box && box.width > 1) side = x < box.x + box.width / 2 ? -1 : 1;
+        if (zone) postMessage({type:'mouse_zone', zone:zone, x:x, y:y, taps:rememberZone(zone), native:cat, side:side});
         if (!cat) return;
         var now = Date.now();
         if (now - pokeLast < 2500) pokeCombo++; else pokeCombo = 1;
@@ -58,6 +123,58 @@ function reportPokeHit(x, y) {
         postMessage({type:'poke_hit', category: cat, combo: (pokeCombo % 3 === 0)});
     } catch (err) { }
 }
+// ---- 捏脸拖动：按住脸/额头拖动时持续上报，主进程映射成脸颊+歪头反应 ----
+var faceDrag = null, faceDragLast = 0;
+// DragModule 用同一块 canvas 拖动整个窗口；脸/额头上的按住拖动要留给捏脸，不能再搬窗口。
+window.__petFaceDragEnabled = function(x, y) {
+    try {
+        var settings = window.__petSettings || {};
+        if (settings.mouse_zones === '0' || settings.mouse_face_drag === '0') return false;
+        if (window.petEditOn) return false;
+        if (typeof model === 'undefined' || !model || typeof model.hitTest !== 'function') return false;
+        var areas = model.hitTest(x, y) || [];
+        var zone = zoneAt(x, y, areas);
+        return zone === 'face';
+    } catch (err) { return false; }
+};
+window.addEventListener('mousedown', function(e) {
+    if (window.petEditOn || e.button !== 0 || !e.target || e.target.tagName !== 'CANVAS') return;
+    try {
+        if (typeof model === 'undefined' || !model || typeof model.hitTest !== 'function') return;
+        var areas = model.hitTest(e.clientX, e.clientY) || [];
+        var zone = zoneAt(e.clientX, e.clientY, areas);
+        if (zone !== 'face') return;
+        var settings = window.__petSettings || {};
+        if (settings.mouse_zones === '0' || settings.mouse_face_drag === '0') return;
+        faceDrag = {x:e.screenX, y:e.screenY, zone:zone, moved:false};
+    } catch (err) { }
+}, true);
+window.addEventListener('mousemove', function(e) {
+    if (!faceDrag) return;
+    if ((e.buttons & 1) === 0) { faceDrag = null; return; }
+    var dx = e.screenX - faceDrag.x;
+    var dy = e.screenY - faceDrag.y;
+    if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+    faceDrag.moved = true;
+    window.__petFaceDragged = true;
+    var now = Date.now();
+    // 直接在前端更新面部叠加层，不再绕主进程往返，避免 10Hz 级别的卡顿
+    if (now - faceDragLast < 16) return;
+    faceDragLast = now;
+    try {
+        messageBus._dispatch({type:'pet_face_drag', dx:dx, dy:dy,
+            strength:Math.min(1, Math.sqrt(dx * dx + dy * dy) / 90)});
+    } catch (err) { }
+}, true);
+window.addEventListener('mouseup', function() {
+    if (!faceDrag) return;
+    var moved = faceDrag.moved === true;
+    faceDrag = null;
+    if (moved) {
+        try { messageBus._dispatch({type:'pet_face_drag_end'}); } catch (err) { }
+        postMessage({type:'mouse_face_drag_end'});
+    }
+}, true);
 (function() {
     // ---- 坐标换算（窗口 CSS 像素 <-> 模型单位） ----
     function view() { return window.petView || {mx:0, my:0, ms:1}; }
@@ -354,7 +471,7 @@ function reportPokeHit(x, y) {
         row.appendChild(t); row.appendChild(m); row.appendChild(d);
         box.appendChild(row);
     }
-    var GESTURE_VERB = {dblclick:'双击', longpress:'长按', stroke:'来回抚摸', wheel:'用滚轮戳'};
+    var GESTURE_VERB = {dblclick:'双击', longpress:'长按', stroke:'来回抚摸', wheel:'滚轮戳'};
     function fillGestures(r) {
         var g = r.gestures || {};
         var rn = r.name || '区域名';
@@ -363,7 +480,7 @@ function reportPokeHit(x, y) {
             var tx = document.querySelector('.rm-gtx[data-g=' + k + ']');
             var it = g[k] || {};
             if (on) on.checked = !!it.on;
-            if (tx) { tx.value = it.msg || ''; tx.placeholder = '默认：哥哥' + GESTURE_VERB[k] + '了桌宠的「' + rn + '」'; }
+            if (tx) { tx.value = it.msg || ''; tx.placeholder = '默认：我的「' + rn + '」被' + GESTURE_VERB[k] + '了'; }
         });
     }
     function collectGestures() {
@@ -1012,14 +1129,14 @@ polygon.region-box.selected { fill:rgba(238,0,102,0.15); stroke:#e06; }
             "dblclick" => r.DblclickOn ? DefaultText(r.DblclickMsg, r.Name, "双击") : null,
             "longpress" => r.LongpressOn ? DefaultText(r.LongpressMsg, r.Name, "长按") : null,
             "stroke" => r.StrokeOn ? DefaultText(r.StrokeMsg, r.Name, "来回抚摸") : null,
-            "wheel" => r.WheelOn ? DefaultText(r.WheelMsg, r.Name, "用滚轮戳") : null,
+            "wheel" => r.WheelOn ? DefaultText(r.WheelMsg, r.Name, "滚轮戳") : null,
             _ => null,
         };
     }
 
     /// <summary>自定义话术留空时用的默认模板。</summary>
     public static string DefaultText(string msg, string regionName, string verb) =>
-        string.IsNullOrWhiteSpace(msg) ? $"哥哥{verb}了桌宠的「{regionName}」" : msg;
+        string.IsNullOrWhiteSpace(msg) ? $"我的「{regionName}」被{verb}了" : msg;
 
     /// <summary>
     /// 一次性迁移：区域新增了「手势反应」后，老区域（从没配过手势）统一按默认「只开双击」，
@@ -1359,11 +1476,11 @@ polygon.region-box.selected { fill:rgba(238,0,102,0.15); stroke:#e06; }
             string file = Path.Combine(dir, "regions.json");
             string json = JsonSerializer.Serialize(GetRegions(), new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(file, json);
-            hub.Report($"[桌宠区域预设已导出: {file}]");
+            hub.Report($"我的互动区域预设被导出到：{file}");
         }
         catch (Exception e)
         {
-            hub.Report("桌宠区域导出失败: " + e.Message);
+            hub.Report("我的互动区域预设没能被导出：" + e.Message);
         }
     }
 
@@ -1372,7 +1489,7 @@ polygon.region-box.selected { fill:rgba(238,0,102,0.15); stroke:#e06; }
         try
         {
             string file = Path.Combine(AlifePath.StorageFolderPath, "Live2DDeskPet", "RegionPresets", "regions.json");
-            if (!File.Exists(file)) { hub.Report("桌宠区域导入失败: 未找到 regions.json"); return; }
+            if (!File.Exists(file)) { hub.Report("我的互动区域预设没能被导入：没找到 regions.json"); return; }
             List<PetRegionConfig>? regions = JsonSerializer.Deserialize<List<PetRegionConfig>>(File.ReadAllText(file));
             if (regions == null) return;
             PushUndo();
@@ -1381,7 +1498,7 @@ polygon.region-box.selected { fill:rgba(238,0,102,0.15); stroke:#e06; }
         }
         catch (Exception e)
         {
-            hub.Report("桌宠区域导入失败: " + e.Message);
+            hub.Report("我的互动区域预设没能被导入：" + e.Message);
         }
     }
 
@@ -1430,7 +1547,7 @@ polygon.region-box.selected { fill:rgba(238,0,102,0.15); stroke:#e06; }
             return;
 
         string message = string.IsNullOrWhiteSpace(tap.Message)
-            ? $"桌宠部位「{region.Name}」被触摸 x{count}"
+            ? $"我的「{region.Name}」被触摸了 {count} 下"
             : tap.Message;
         onInteracted?.Invoke(message);
     }
@@ -1536,7 +1653,7 @@ public class PetRegionConfig
     public List<double> Points { get; set; } = new();
     public List<PetRegionTap> Taps { get; set; } = new();
 
-    // ---- 手势反应（按区域各自配置；On=是否启用，Msg=自定义话术，留空用默认"哥哥X了桌宠的「区域名」"） ----
+    // ---- 手势反应（按区域各自配置；On=是否启用，Msg=自定义话术，留空用默认「我的『区域名』被X了」） ----
     public bool DblclickOn { get; set; }
     public string DblclickMsg { get; set; } = "";
     public bool LongpressOn { get; set; }

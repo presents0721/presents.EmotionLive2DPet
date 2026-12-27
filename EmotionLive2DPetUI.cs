@@ -383,8 +383,8 @@ public sealed class EmotionLive2DPetUI : ModuleUIBase<EmotionLive2DPet, EmotionL
         b.OpenElement(s++, "div");
         b.AddAttribute(s++, "class", "el2d-card");
         CardTitle(b, ref s, "表演");
-        RangeInput(b, ref s, "表情强度", Configuration.ExpressionIntensity, 0.2, 2.0, 0.05,
-            v => { Configuration.ExpressionIntensity = v; Sync(); }, "越大，FACS 表情越明显。");
+        RangeInput(b, ref s, "表情强度", Configuration.ExpressionIntensity, 0.2, 3.0, 0.05,
+            v => { Configuration.ExpressionIntensity = v; Sync(); }, "越大，FACS 表情越明显；2.4 以上是二次元夸张/颜艺档。");
         RangeInput(b, ref s, "身体动作幅度", Configuration.BodyMotionGain, 0.2, 2.0, 0.05,
             v => { Configuration.BodyMotionGain = v; Sync(); }, "影响头部摆动、身体倾斜与呼吸。");
         BoolInput(b, ref s, "自动情绪表演", Configuration.AutoEmotionFromChat,

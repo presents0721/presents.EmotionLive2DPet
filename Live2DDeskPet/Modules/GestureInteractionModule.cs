@@ -27,6 +27,13 @@ public class GestureInteractionModule : IPetModule, IDisposable
 #pet-ctx-menu.show { display:block; }
 #pet-ctx-menu div { padding:5px 10px; border-radius:5px; cursor:pointer; white-space:nowrap; }
 #pet-ctx-menu div:hover { background:rgba(255,255,255,0.16); }
+#pet-ctx-menu .ctx-sep { height:1px; margin:4px 6px; padding:0; background:rgba(255,255,255,0.12); cursor:default; }
+#pet-ctx-menu .ctx-sep:hover { background:rgba(255,255,255,0.12); }
+#pet-ctx-menu .ctx-section { padding:5px 10px 2px; color:#8ab4f8; font-size:11px; cursor:default; }
+#pet-ctx-menu .ctx-section:hover { background:transparent; }
+#pet-ctx-menu .ctx-toggle { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#pet-ctx-menu .ctx-toggle .ctx-val { font-size:11px; color:#999; }
+#pet-ctx-menu .ctx-toggle.on .ctx-val { color:#4ade80; }
 #pet-settings-btn {
     position:fixed; right:15px; bottom:192px; width:28px; height:28px;
     background:rgba(0,0,0,0.4); backdrop-filter:blur(10px); border-radius:50%;
@@ -75,6 +82,15 @@ public class GestureInteractionModule : IPetModule, IDisposable
     <div data-act='nod'>打个招呼</div>
     <div data-act='input'>打开输入框</div>
     <div data-act='mute'>安静一下</div>
+    <div class='ctx-sep'></div>
+    <div class='ctx-section'>具身生成</div>
+    <div data-act='embodied-expression' class='ctx-toggle' id='ctx-emb-expression'>
+        <span>具身表情</span><span class='ctx-val' id='ctx-emb-expression-val'>开</span>
+    </div>
+    <div data-act='embodied-motion' class='ctx-toggle' id='ctx-emb-motion'>
+        <span>具身动作</span><span class='ctx-val' id='ctx-emb-motion-val'>开</span>
+    </div>
+    <div class='ctx-sep'></div>
     <div data-act='outfit'>外观与表演…</div>
     <div data-act='calibration'>表情校准…</div>
     <div data-act='models'>更换模型…</div>
@@ -100,6 +116,31 @@ public class GestureInteractionModule : IPetModule, IDisposable
     window.__petGesture = true;
     window.__petSettings = {};
     window.__petItems = {};
+
+    // ---- 「具身生成」区里的两个独立开关：表情层 / 动作层 ----
+    window.__petAutoExpression = true;
+    window.__petAutoMotion = true;
+    function setEmbodiedState(expression, motion) {
+        window.__petAutoExpression = !!expression;
+        window.__petAutoMotion = !!motion;
+        var exprRow = document.getElementById('ctx-emb-expression');
+        var exprVal = document.getElementById('ctx-emb-expression-val');
+        var motionRow = document.getElementById('ctx-emb-motion');
+        var motionVal = document.getElementById('ctx-emb-motion-val');
+        if (exprRow) exprRow.classList.toggle('on', !!expression);
+        if (exprVal) exprVal.textContent = expression ? '开' : '关';
+        if (motionRow) motionRow.classList.toggle('on', !!motion);
+        if (motionVal) motionVal.textContent = motion ? '开' : '关';
+    }
+    messageBus.on('switch_list', function(msg) {
+        if (!msg) return;
+        var fallback = typeof msg.auto === 'boolean' ? msg.auto : true;
+        setEmbodiedState(
+            typeof msg.autoExpression === 'boolean' ? msg.autoExpression : fallback,
+            typeof msg.autoMotion === 'boolean' ? msg.autoMotion : fallback
+        );
+    });
+
     function view() { return window.petView || {mx:0, my:0, ms:1}; }
     var lastArea = '';
     function areaAt(x, y) {
@@ -132,7 +173,7 @@ public class GestureInteractionModule : IPetModule, IDisposable
     // ---- 弹层/面板：上报矩形，避免被穿透判定漏掉 ----
     function reportUi() {
         var items = [];
-        var ids = ['pet-settings-panel', 'pet-outfit-panel', 'pet-cal-panel', 'pet-model-panel', 'pet-ctx-menu', 'region-toolbar', 'region-meta', 'pet-height-panel'];
+        var ids = ['pet-settings-panel', 'pet-outfit-panel', 'pet-cal-panel', 'pet-model-panel', 'pet-ctx-menu', 'input-container', 'region-toolbar', 'region-meta', 'pet-height-panel'];
         for (var i = 0; i < ids.length; i++) {
             var el = document.getElementById(ids[i]);
             if (!el || !el.classList.contains('show')) continue;
@@ -227,6 +268,18 @@ public class GestureInteractionModule : IPetModule, IDisposable
         var t = e.target && e.target.closest ? e.target.closest('[data-act],[data-key]') : null;
         if (!t) return;
         var act = t.getAttribute('data-act');
+        if (act === 'embodied-expression') {
+            var nextExpression = !window.__petAutoExpression;
+            setEmbodiedState(nextExpression, window.__petAutoMotion);
+            postMessage({type:'switch_auto', expression: nextExpression});
+            return;
+        }
+        if (act === 'embodied-motion') {
+            var nextMotion = !window.__petAutoMotion;
+            setEmbodiedState(window.__petAutoExpression, nextMotion);
+            postMessage({type:'switch_auto', motion: nextMotion});
+            return;
+        }
         if (act === 'ps-close') { var p = document.getElementById('pet-settings-panel'); if (p) p.classList.remove('show'); reportUi(); return; }
         if (act === 'ps-toggle') { postMessage({type:'pet_menu', action:'settings'}); return; }
         if (act === 'outfit') {
@@ -308,13 +361,25 @@ public class GestureInteractionModule : IPetModule, IDisposable
         if (window.petEditOn || !onCanvas(e)) return;
         e.preventDefault();
         if (window.__petSettings.menu === '0') return;
+        // 原生菜单在窗口外弹出，不会被窗口边界截断，也不挡模型；坐标留给极少数降级情况用
+        window.__petCtxX = e.clientX;
+        window.__petCtxY = e.clientY;
+        postMessage({type:'pet_context_menu'});
+    }, true);
+
+    function showHtmlMenu(x, y) {
         var m = document.getElementById('pet-ctx-menu');
         if (!m) return;
-        m.style.left = Math.min(e.clientX, Math.max(0, window.innerWidth - 140)) + 'px';
-        m.style.top = Math.min(e.clientY, Math.max(0, window.innerHeight - 170)) + 'px';
         m.classList.add('show');
+        var mw = m.offsetWidth || 140, mh = m.offsetHeight || 200;
+        m.style.left = Math.max(0, Math.min(x, window.innerWidth - mw - 2)) + 'px';
+        m.style.top = Math.max(0, Math.min(y, window.innerHeight - mh - 2)) + 'px';
+        setEmbodiedState(window.__petAutoExpression, window.__petAutoMotion);
         reportUi();
-    }, true);
+    }
+    messageBus.on('pet_ctx_fallback', function() {
+        showHtmlMenu(window.__petCtxX || 0, window.__petCtxY || 0);
+    });
     document.addEventListener('click', function(e) {
         var m = document.getElementById('pet-ctx-menu');
         if (m && !(e.target.closest && e.target.closest('#pet-ctx-menu'))) { m.classList.remove('show'); reportUi(); }
@@ -331,6 +396,8 @@ public class GestureInteractionModule : IPetModule, IDisposable
     readonly PetWindow window;
     readonly RegionInteractionModule regionModule;
     readonly PetInteractionHub hub;
+    readonly OutfitModule outfitModule;
+    readonly MouseThroughModule mouseThroughModule;
     readonly System.Threading.Timer desktopTimer;
 
     readonly object gate = new();
@@ -350,17 +417,25 @@ public class GestureInteractionModule : IPetModule, IDisposable
     // 窗口 Hide() 后页面里所有按钮都不可见、SkipTaskbar 也无法从任务栏找回，
     // 因此必须有一个窗口外的入口（参考 presents.DeskPet3D 的托盘实现）。
     static NotifyIcon? petTray;
+    static ContextMenuStrip? petContextMenu;
+    static ToolStripMenuItem? petContextExpression;
+    static ToolStripMenuItem? petContextMotion;
+    static ToolStripMenuItem? petContextGaze;
+    static System.Windows.Forms.Timer? petMenuTimer;
     static volatile bool trayReady;
     static bool trayStarted;
     static SynchronizationContext? traySync;
     static GestureInteractionModule? activeInstance;
 
-    public GestureInteractionModule(PetBridge bridge, PetWindow window, RegionInteractionModule regionModule, PetInteractionHub hub)
+    public GestureInteractionModule(PetBridge bridge, PetWindow window, RegionInteractionModule regionModule,
+        PetInteractionHub hub, OutfitModule outfitModule, MouseThroughModule mouseThroughModule)
     {
         this.bridge = bridge;
         this.window = window;
         this.regionModule = regionModule;
         this.hub = hub;
+        this.outfitModule = outfitModule;
+        this.mouseThroughModule = mouseThroughModule;
 
         foreach ((string Key, string Label, string Group, bool Default) in PetInteractionHub.BoolCatalog)
             hub.Register(new PetSetting { Key = Key, Label = Label, Group = Group, Type = PetSettingType.Bool, Default = Default ? "1" : "0" });
@@ -399,11 +474,21 @@ public class GestureInteractionModule : IPetModule, IDisposable
             case "pet_menu":
                 HandleMenu(data);
                 break;
+            case "pet_context_menu":
+                ShowNativeContextMenu();
+                break;
             case "setting_set":
                 {
                     string key = data.TryGetProperty("key", out JsonElement kp) ? (kp.GetString() ?? "") : "";
                     string value = data.TryGetProperty("value", out JsonElement vp) ? (vp.GetString() ?? "") : "";
-                    if (!string.IsNullOrEmpty(key)) { hub.SetValue(key, value); SendSettings(); }
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        hub.SetValue(key, value);
+                        SendSettings();
+                        // 设置面板里改「视线跟随鼠标」也要立刻生效，不用等下一次重新下发设置
+                        if (key == "gaze_follow")
+                            bridge.SendMessage("gaze_follow", new { enabled = value is "1" or "true" or "True" or "on" });
+                    }
                     break;
                 }
             case "region_ready":
@@ -431,19 +516,33 @@ public class GestureInteractionModule : IPetModule, IDisposable
     void HandleMenu(JsonElement data)
     {
         string action = data.TryGetProperty("action", out JsonElement ap) ? (ap.GetString() ?? "") : "";
+        HandleMenuAction(action);
+    }
+
+    void HandleMenuAction(string action)
+    {
         switch (action)
         {
             case "nod":
-                if (hub.IsOn("menu")) hub.Report("哥哥跟桌宠打了个招呼");
+                if (hub.IsOn("menu")) hub.Report("刚刚跟我打了个招呼");
                 break;
             case "input":
                 bridge.SendMessage("input_toggle", new { on = true });
                 break;
             case "mute":
-                if (hub.IsOn("menu")) hub.Report("哥哥想让自己安静一会儿");
+                if (hub.IsOn("menu")) hub.Report("刚刚想让我安静一会儿");
                 break;
             case "hide":
                 HidePet(true);
+                break;
+            case "outfit":
+                bridge.SendMessage("pet_outfit_open", new { });
+                break;
+            case "calibration":
+                bridge.SendMessage("pet_calibration_open", new { });
+                break;
+            case "models":
+                bridge.SendMessage("pet_model_open", new { });
                 break;
             case "settings":
                 bridge.SendMessage("pet_settings_open", new { });
@@ -454,6 +553,147 @@ public class GestureInteractionModule : IPetModule, IDisposable
                 }
                 break;
         }
+    }
+
+    /// <summary>
+    /// 右键菜单用 WinForms 原生菜单：它是独立弹出窗口，可以画到桌宠窗口外面，
+    /// 不会被窗口边界截断，也不会盖住人物；优先贴在模型右侧，其次左侧。
+    /// </summary>
+    void ShowNativeContextMenu()
+    {
+        if (hub.IsOn("menu") == false) return;
+        SynchronizationContext? ctx = traySync;
+        if (ctx == null || trayReady == false)
+        {
+            // 托盘线程还没就绪时退回窗口内 HTML 菜单（极少见，仍可能被窗口边界裁剪）
+            bridge.SendMessage("pet_ctx_fallback", new { });
+            return;
+        }
+        ctx.Post(_ => ShowNativeContextMenuOnUi(), null);
+    }
+
+    void ShowNativeContextMenuOnUi()
+    {
+        try
+        {
+            ContextMenuStrip menu = EnsureContextMenu();
+            if (petContextExpression != null)
+                petContextExpression.Text = $"具身表情：{(outfitModule.AutoExpression ? "开" : "关")}";
+            if (petContextMotion != null)
+                petContextMotion.Text = $"具身动作：{(outfitModule.AutoMotion ? "开" : "关")}";
+            if (petContextGaze != null)
+                petContextGaze.Text = $"鼠标追踪：{(hub.IsOn("gaze_follow") ? "开" : "关")}";
+            if (menu.Visible) menu.Close();
+
+            Size size = menu.GetPreferredSize(Size.Empty);
+            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Rectangle b = window.Bounds;   // 逻辑坐标，换成物理像素再和屏幕坐标比较
+            float dpi = window.Dpi;
+            Rectangle pet = Rectangle.FromLTRB(
+                (int)Math.Round(b.Left * dpi), (int)Math.Round(b.Top * dpi),
+                (int)Math.Round(b.Right * dpi), (int)Math.Round(b.Bottom * dpi));
+
+            int x = pet.Right + 6;
+            if (x + size.Width > wa.Right) x = pet.Left - size.Width - 6;
+            if (x < wa.Left) x = Math.Min(Cursor.Position.X, wa.Right - size.Width);
+            int y = Cursor.Position.Y - 10;
+            if (y + size.Height > wa.Bottom) y = wa.Bottom - size.Height;
+            if (y < wa.Top) y = wa.Top;
+            petMenuTimer?.Start();
+            menu.Show(new Point(Math.Max(wa.Left, x), y));
+        }
+        catch (Exception e)
+        {
+            AlifeLog.LogWarning("[Live2D桌宠] 原生右键菜单打开失败：" + e.Message);
+        }
+    }
+
+    /// <summary>菜单只建一次，反复 Show；关闭时不能同步 Dispose 自己，否则会抛「已释放对象」。</summary>
+    ContextMenuStrip EnsureContextMenu()
+    {
+        if (petContextMenu != null) return petContextMenu;
+
+        ContextMenuStrip menu = new() { ShowImageMargin = false };
+        menu.Items.Add(CreateMenuItem("打个招呼", "nod"));
+        menu.Items.Add(CreateMenuItem("打开输入框", "input"));
+        menu.Items.Add(CreateMenuItem("安静一下", "mute"));
+        menu.Items.Add(new ToolStripSeparator());
+
+        ToolStripMenuItem expressionItem = new("具身表情");
+        expressionItem.Click += (_, _) =>
+        {
+            try { outfitModule.SetAutoExpression(!outfitModule.AutoExpression); }
+            catch (Exception e) { AlifeLog.LogWarning("[Live2D桌宠] 切换具身表情失败：" + e.Message); }
+        };
+        ToolStripMenuItem motionItem = new("具身动作");
+        motionItem.Click += (_, _) =>
+        {
+            try { outfitModule.SetAutoMotion(!outfitModule.AutoMotion); }
+            catch (Exception e) { AlifeLog.LogWarning("[Live2D桌宠] 切换具身动作失败：" + e.Message); }
+        };
+        ToolStripMenuItem gazeItem = new("鼠标追踪");
+        gazeItem.Click += (_, _) =>
+        {
+            try
+            {
+                bool next = !hub.IsOn("gaze_follow");
+                hub.SetValue("gaze_follow", next ? "1" : "0");
+                bridge.SendMessage("gaze_follow", new { enabled = next });
+                SendSettings();
+            }
+            catch (Exception e) { AlifeLog.LogWarning("[Live2D桌宠] 切换视线跟随失败：" + e.Message); }
+        };
+        petContextExpression = expressionItem;
+        petContextMotion = motionItem;
+        petContextGaze = gazeItem;
+        menu.Items.Add(expressionItem);
+        menu.Items.Add(motionItem);
+        menu.Items.Add(gazeItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        menu.Items.Add(CreateMenuItem("外观与表演…", "outfit"));
+        menu.Items.Add(CreateMenuItem("表情校准…", "calibration"));
+        menu.Items.Add(CreateMenuItem("更换模型…", "models"));
+        menu.Items.Add(CreateMenuItem("先躲起来", "hide"));
+        menu.Items.Add(CreateMenuItem("设置…", "settings"));
+
+        // 原生菜单由托盘线程弹出，点窗口外/按 Esc 时宿主的失焦事件不一定送进来，
+        // 这里用 80ms 的全局按键轮询主动收起，避免“不点菜单项就关不掉”。
+        petMenuTimer = new System.Windows.Forms.Timer { Interval = 80 };
+        petMenuTimer.Tick += (_, _) => CloseContextMenuOnOutsideClick();
+
+        petContextMenu = menu;
+        return menu;
+    }
+
+    /// <summary>菜单打开期间检测菜单外点击或 Esc，主动关闭。</summary>
+    static void CloseContextMenuOnOutsideClick()
+    {
+        ContextMenuStrip? menu = petContextMenu;
+        if (menu == null || menu.Visible == false)
+        {
+            petMenuTimer?.Stop();
+            return;
+        }
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
+        {
+            menu.Close();
+            return;
+        }
+        bool pressed = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        if (pressed && menu.Bounds.Contains(Cursor.Position) == false) menu.Close();
+    }
+
+    ToolStripMenuItem CreateMenuItem(string text, string action)
+    {
+        ToolStripMenuItem item = new(text);
+        item.Click += (_, _) =>
+        {
+            try { HandleMenuAction(action); }
+            catch (Exception e) { AlifeLog.LogWarning("[Live2D桌宠] 右键菜单动作失败：" + e.Message); }
+        };
+        return item;
     }
 
     bool Allow(string key, int ms)
@@ -484,7 +724,7 @@ public class GestureInteractionModule : IPetModule, IDisposable
         else if (!dwellReported && now - dwellSince > 2200)
         {
             dwellReported = true;
-            if (Allow("dwell", 5000)) hub.Report($"哥哥的鼠标在桌宠的「{part}」上停了好一会儿");
+            if (Allow("dwell", 5000)) hub.Report($"鼠标停在我的「{part}」上好一会儿了");
         }
     }
 
@@ -495,7 +735,7 @@ public class GestureInteractionModule : IPetModule, IDisposable
             long now = Environment.TickCount64;
             if (!hub.EditMode && hub.IsOn("neglect") && now - lastCursorMoveTick > 10 * 60 * 1000)
             {
-                if (Allow("neglect", 30 * 60 * 1000)) hub.Report("哥哥已经有很久没理我了");
+                if (Allow("neglect", 30 * 60 * 1000)) hub.Report("我已经很久没被理过了");
             }
             if (hub.EditMode) return;
             Rectangle b = window.Bounds;
@@ -514,7 +754,7 @@ public class GestureInteractionModule : IPetModule, IDisposable
                     edgeLatched = true;
                     b.X = nx; b.Y = ny;
                     _ = window.SetBoundsAsync(b);
-                    if (Allow("edge", 15000)) hub.Report("桌宠被拖到屏幕边缘贴住了");
+                    if (Allow("edge", 15000)) hub.Report("我被拖到屏幕边缘贴住了");
                 }
                 else if (!near) edgeLatched = false;
             }
@@ -524,7 +764,7 @@ public class GestureInteractionModule : IPetModule, IDisposable
                 if (fullyOut)
                 {
                     if (outsideSince == 0) outsideSince = now;
-                    else if (now - outsideSince > 1500) { outsideSince = 0; ReturnHome(); if (Allow("return", 15000)) hub.Report("桌宠被丢出了屏幕，自己爬回来了"); }
+                    else if (now - outsideSince > 1500) { outsideSince = 0; ReturnHome(); if (Allow("return", 15000)) hub.Report("我被丢出了屏幕，又自己爬回来了"); }
                 }
                 else outsideSince = 0;
             }
@@ -682,6 +922,11 @@ public class GestureInteractionModule : IPetModule, IDisposable
         {
             NotifyIcon? tray = petTray;
             petTray = null;
+            ContextMenuStrip? ctxMenu = petContextMenu;
+            petContextMenu = null;
+            petContextExpression = null;
+            petContextMotion = null;
+            petContextGaze = null;
             trayReady = false;
             trayStarted = false;
             SynchronizationContext? ctx = traySync;
@@ -694,6 +939,18 @@ public class GestureInteractionModule : IPetModule, IDisposable
                 {
                     try
                     {
+                        if (ctxMenu is not null) ctxMenu.Dispose();
+                    }
+                    catch { }
+                    try
+                    {
+                        petMenuTimer?.Stop();
+                        petMenuTimer?.Dispose();
+                        petMenuTimer = null;
+                    }
+                    catch { }
+                    try
+                    {
                         if (tray is not null) { tray.Visible = false; tray.Dispose(); }
                     }
                     catch { }
@@ -703,9 +960,13 @@ public class GestureInteractionModule : IPetModule, IDisposable
                     try { System.Windows.Forms.Application.ExitThread(); } catch { }
                 }, null);
             }
-            else if (tray is not null)
+            else
             {
-                try { tray.Visible = false; tray.Dispose(); } catch { }
+                try { if (ctxMenu is not null) ctxMenu.Dispose(); } catch { }
+                if (tray is not null)
+                {
+                    try { tray.Visible = false; tray.Dispose(); } catch { }
+                }
             }
         }
         catch { }
@@ -716,6 +977,7 @@ public class GestureInteractionModule : IPetModule, IDisposable
     const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_SHIFT = 0x0004;
     const uint WM_HOTKEY = 0x0312;
     const int VK_F12 = 0x7B;
+    const int VK_LBUTTON = 0x01, VK_RBUTTON = 0x02, VK_ESCAPE = 0x1B;
     const int HWND_MESSAGE = -3;
     static IntPtr msgWnd;
     static Dictionary<int, Action> hotkeyHandlers = new();
@@ -769,8 +1031,17 @@ public class GestureInteractionModule : IPetModule, IDisposable
     {
         try
         {
-            RegisterKey("P", () => { if (hub.IsOn("hotkey")) hub.Report("哥哥用热键戳了我一下"); });
-            RegisterKey("M", () => { if (hub.IsOn("hotkey")) hub.Report("哥哥用热键让我安静一会儿"); });
+            RegisterKey("P", () => { if (hub.IsOn("hotkey")) hub.Report("刚刚被热键戳了一下"); });
+            RegisterKey("M", () => { if (hub.IsOn("hotkey")) hub.Report("刚刚被热键要求安静一会儿"); });
+            RegisterKey("L", () =>
+            {
+                if (hub.IsOn("hotkey") == false) return;
+                mouseThroughModule.ToggleMouseThrough();
+                bridge.SendMessage("pet_hint", new {
+                    text = mouseThroughModule.IsMouseThrough ? "鼠标穿透：开（点不到桌宠了）" : "鼠标穿透：关",
+                    ms = 2500
+                });
+            });
 
             // Ctrl+Alt+H 常被其他桌宠（3D 桌宠）或输入法/截图工具占用，失败时自动降级，
             // 保证用户仍有一个不用找托盘的显隐入口。
@@ -824,5 +1095,6 @@ public class GestureInteractionModule : IPetModule, IDisposable
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string? name);
 }
